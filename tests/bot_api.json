@@ -1,0 +1,261 @@
+{
+ "getMe": {
+  "required": [],
+  "optional": []
+ },
+ "deleteWebhook": {
+  "required": [],
+  "optional": [
+   "drop_pending_updates"
+  ]
+ },
+ "setMyCommands": {
+  "required": [
+   "commands"
+  ],
+  "optional": [
+   "scope",
+   "language_code"
+  ]
+ },
+ "setMySettings": {
+  "required": [],
+  "optional": [
+   "supports_inline_queries",
+   "inline_query_placeholder",
+   "needs_inline_query_location",
+   "inline_feedback_share_denominator",
+   "can_join_groups",
+   "can_read_all_group_messages",
+   "can_connect_to_business",
+   "can_manage_bots",
+   "supports_guest_queries",
+   "supports_join_request_queries",
+   "has_topics_enabled",
+   "allows_users_to_create_topics",
+   "has_topic_sidebar",
+   "can_communicate_with_bots",
+   "callback_query_mode"
+  ]
+ },
+ "getUpdates": {
+  "required": [],
+  "optional": [
+   "offset",
+   "limit",
+   "timeout",
+   "allowed_updates"
+  ]
+ },
+ "sendMessage": {
+  "required": [
+   "text"
+  ],
+  "optional": [
+   "chat_id",
+   "business_connection_id",
+   "message_thread_id",
+   "direct_messages_topic_id",
+   "parse_mode",
+   "entities",
+   "link_preview_options",
+   "disable_notification",
+   "protect_content",
+   "allow_paid_broadcast",
+   "message_effect_id",
+   "suggested_post_parameters",
+   "reply_parameters",
+   "reply_markup",
+   "ephemeral_message_parameters",
+   "receiver_user_id",
+   "callback_query_id",
+   "allow_sending_without_reply",
+   "disable_web_page_preview",
+   "reply_to_message_id"
+  ]
+ },
+ "sendMessageDraft": {
+  "required": [
+   "chat_id",
+   "draft_id"
+  ],
+  "optional": [
+   "message_thread_id",
+   "text",
+   "parse_mode",
+   "entities",
+   "can_stop",
+   "keep_on_stop"
+  ]
+ },
+ "sendRichMessage": {
+  "required": [
+   "rich_message"
+  ],
+  "optional": [
+   "chat_id",
+   "business_connection_id",
+   "message_thread_id",
+   "direct_messages_topic_id",
+   "disable_notification",
+   "protect_content",
+   "allow_paid_broadcast",
+   "message_effect_id",
+   "suggested_post_parameters",
+   "reply_parameters",
+   "reply_markup",
+   "ephemeral_message_parameters"
+  ]
+ },
+ "sendWidget": {
+  "required": [
+   "chat_id",
+   "html"
+  ],
+  "optional": [
+   "message_thread_id",
+   "width",
+   "height",
+   "public_data",
+   "chat_data",
+   "caption",
+   "parse_mode",
+   "caption_entities",
+   "show_caption_above_media",
+   "allow_queries",
+   "is_shared",
+   "disable_notification",
+   "protect_content",
+   "allow_paid_broadcast",
+   "message_effect_id",
+   "reply_parameters",
+   "reply_markup"
+  ]
+ },
+ "sendPhoto": {
+  "required": [
+   "photo"
+  ],
+  "optional": [
+   "chat_id",
+   "business_connection_id",
+   "message_thread_id",
+   "direct_messages_topic_id",
+   "caption",
+   "parse_mode",
+   "caption_entities",
+   "show_caption_above_media",
+   "has_spoiler",
+   "disable_notification",
+   "protect_content",
+   "allow_paid_broadcast",
+   "message_effect_id",
+   "suggested_post_parameters",
+   "reply_parameters",
+   "reply_markup",
+   "ephemeral_message_parameters",
+   "receiver_user_id",
+   "callback_query_id",
+   "allow_sending_without_reply",
+   "reply_to_message_id"
+  ]
+ },
+ "sendDocument": {
+  "required": [
+   "document"
+  ],
+  "optional": [
+   "chat_id",
+   "business_connection_id",
+   "message_thread_id",
+   "direct_messages_topic_id",
+   "thumbnail",
+   "caption",
+   "parse_mode",
+   "caption_entities",
+   "disable_content_type_detection",
+   "disable_notification",
+   "protect_content",
+   "allow_paid_broadcast",
+   "message_effect_id",
+   "suggested_post_parameters",
+   "reply_parameters",
+   "reply_markup",
+   "ephemeral_message_parameters",
+   "receiver_user_id",
+   "callback_query_id",
+   "allow_sending_without_reply",
+   "reply_to_message_id"
+  ]
+ },
+ "sendChatAction": {
+  "required": [
+   "chat_id",
+   "action"
+  ],
+  "optional": [
+   "business_connection_id",
+   "message_thread_id"
+  ]
+ },
+ "getFile": {
+  "required": [
+   "file_id"
+  ],
+  "optional": []
+ },
+ "answerCallbackQuery": {
+  "required": [
+   "callback_query_id"
+  ],
+  "optional": [
+   "text",
+   "show_alert",
+   "url",
+   "cache_time"
+  ]
+ },
+ "editMessageText": {
+  "required": [],
+  "optional": [
+   "text",
+   "business_connection_id",
+   "chat_id",
+   "message_id",
+   "inline_message_id",
+   "parse_mode",
+   "entities",
+   "link_preview_options",
+   "reply_markup",
+   "rich_message",
+   "disable_web_page_preview"
+  ]
+ },
+ "createForumTopic": {
+  "required": [
+   "chat_id",
+   "name"
+  ],
+  "optional": [
+   "icon_color",
+   "icon_custom_emoji_id"
+  ]
+ },
+ "editForumTopic": {
+  "required": [
+   "chat_id",
+   "message_thread_id"
+  ],
+  "optional": [
+   "name",
+   "icon_custom_emoji_id"
+  ]
+ },
+ "deleteForumTopic": {
+  "required": [
+   "chat_id",
+   "message_thread_id"
+  ],
+  "optional": []
+ }
+}
