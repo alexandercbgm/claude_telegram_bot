@@ -4,6 +4,7 @@ import asyncio
 import html
 import json
 import logging
+import math
 import random
 import tempfile
 import time
@@ -12,7 +13,7 @@ from pathlib import Path
 import anthropic
 import httpx2
 
-from .claude import PROMPT_TOKENS, Answer, explain
+from .claude import BYTES_PER_TOKEN, PROMPT_TOKENS, Answer, explain
 from .money import MODELS, price_of, usd
 from .render import Reply, draft, parse
 from .telegram import Place, TelegramError
@@ -24,6 +25,8 @@ SHORTEN_COST = 0.15  # столько, с запасом, стоит сжати�
 CACHE_LIFE = 55 * 60  # пока кэш жив, старая часть разговора стоит в десятки раз дешевле
 DOWNLOAD_LIMIT = 20 * 2**20  # больше Телеграм ботам не отдаёт
 IMAGE_LIMIT = 5 * 2**20
+IMAGE_TOKENS = 4784  # больше одна картинка не занимает
+PDF_TOKENS = 20_000  # более длинный PDF Claude читает по частям в песочнице: так намного дешевле
 INLINE_LIMIT = 30_000  # текстовые файлы до этого размера Claude видит целиком, большие идут в песочницу
 IMAGES = ("image/jpeg", "image/png", "image/gif", "image/webp")
 TEXT_FILES = tuple(
@@ -143,17 +146,13 @@ class Talk:
 
     async def _ask(self, chat, batch: list, answer: Answer) -> tuple[int, int]:
         bot = self.bot
-        content = await self._content([message for _, message in batch])
+        content, size = await self._content(chat["model"], [message for _, message in batch])
+        max_tokens, budget = self._afford(chat, size)
         question = bot.store.add_message(self.chat, "user", content)
-        history = bot.store.messages(self.chat)
-        try:
-            max_tokens, budget = await self._afford(chat, history)
-        except Refused:
-            bot.store.delete_message(question)
-            raise
         if self._stopped:
             answer.stop = "stopped"
             return question, max_tokens
+        history = bot.store.messages(self.chat)
         self._request = asyncio.create_task(bot.claude.answer(chat, history, max_tokens, answer, budget))
         try:
             await self._request
@@ -161,9 +160,9 @@ class Talk:
             self._request = None
         return question, max_tokens
 
-    async def _content(self, messages: list[dict]) -> list[dict]:
-        """Сообщения Телеграма → блоки Messages API: сначала файлы, потом текст."""
-        blocks, texts = [], []
+    async def _content(self, model: str, messages: list[dict]) -> tuple[list[dict], int]:
+        """Сообщения Телеграма → блоки Messages API, сначала файлы, потом текст, и их размер в токенах."""
+        blocks, texts, size = [], [], 0
         for message in messages:
             text = message.get("text") or message.get("caption") or ""
             if origin := message.get("forward_origin"):
@@ -172,19 +171,21 @@ class Talk:
                 text = "\n".join(f"> {line}" for line in quoted.split("\n")) + f"\n{text}"
             file = message.get("document") or (message.get("photo") or [None])[-1]
             if file:
-                attached, note = await self._attach(file, is_photo="photo" in message)
+                attached, note, tokens = await self._attach(model, file, is_photo="photo" in message)
                 blocks += attached
+                size += tokens
                 text = f"{text}\n{note}" if note else text
             if text.strip():
                 # Телеграм режет длинный текст по 4096 знаков: такие куски склеиваем без разрыва.
                 joint = "" if texts and len(messages) > 1 and len(texts[-1]) >= 4000 else "\n\n"
                 texts += [joint if texts else "", text]
         now = self.bot.limits.now()
-        blocks.append({"type": "text", "text": f"<time>{now:%Y-%m-%d %H:%M %A}</time>\n{''.join(texts)}".strip()})
-        return blocks
+        text = f"<time>{now:%Y-%m-%d %H:%M %A}</time>\n{''.join(texts)}".strip()
+        blocks.append({"type": "text", "text": text})
+        return blocks, size + int(len(text.encode()) / BYTES_PER_TOKEN)
 
-    async def _attach(self, file: dict, is_photo: bool) -> tuple[list[dict], str]:
-        """Передаёт файл в хранилище Claude. Возвращает блоки и пометку для текста."""
+    async def _attach(self, model: str, file: dict, is_photo: bool) -> tuple[list[dict], str, int]:
+        """Передаёт файл в хранилище Claude. Возвращает блоки, пометку для текста и размер в токенах."""
         bot = self.bot
         name = file.get("file_name") or ("photo.jpg" if is_photo else "file")
         mime = "image/jpeg" if is_photo else (file.get("mime_type") or "application/octet-stream")
@@ -197,8 +198,9 @@ class Talk:
                 size = path.stat().st_size
                 if name.lower().endswith(TEXT_FILES) and size <= INLINE_LIMIT:
                     if (text := _decode(path.read_bytes())) is not None:
-                        return [], f'<file name="{name}">\n{text}\n</file>'
+                        return [], f'<file name="{name}">\n{text}\n</file>', 0
                 stored = await bot.claude.upload(self.chat, path, name, mime)
+                pages = await bot.claude.pdf_tokens(path, model) if mime == "application/pdf" else None
             except (TelegramError, httpx2.HTTPError, anthropic.APIError) as error:
                 log.warning("could not take a file: %s", type(error).__name__)
                 raise Refused(
@@ -208,40 +210,31 @@ class Talk:
         in_sandbox = {"type": "container_upload", "file_id": stored}
         note = f"[Файл: {name}]"
         if is_photo:
-            return [{"type": "image", "source": source}], ""
+            pixels = math.ceil(file["width"] / 28) * math.ceil(file["height"] / 28)
+            return [{"type": "image", "source": source}], "", min(pixels, IMAGE_TOKENS)
         if mime in IMAGES and size <= IMAGE_LIMIT:
-            return [{"type": "image", "source": source}, in_sandbox], note
-        if mime == "application/pdf":
-            return [{"type": "document", "source": source, "title": name}, in_sandbox], note
-        return [in_sandbox], note
+            return [{"type": "image", "source": source}, in_sandbox], note, IMAGE_TOKENS
+        if pages and pages <= PDF_TOKENS:
+            return [{"type": "document", "source": source, "title": name}, in_sandbox], note, pages
+        return [in_sandbox], note, 0
 
-    async def _afford(self, chat, history: list[dict]) -> tuple[int, float]:
+    def _afford(self, chat, new: int) -> tuple[int, float]:
         """Сколько токенов и долларов можно потратить на ответ, чтобы не уйти за лимит."""
-        bot = self.bot
-        question = history[-1]["content"]
-        new = len(json.dumps(question, ensure_ascii=False).encode()) / 3.5
-        total = new + (chat["tokens"] or PROMPT_TOKENS)
-        if any(block["type"] != "text" for block in question):
-            try:
-                total = await bot.claude.count(chat, history)
-            except anthropic.BadRequestError as error:
-                raise Refused(html.escape(explain(error)[0])) from error
-            except (anthropic.APIError, httpx2.HTTPError) as error:
-                log.warning("could not count tokens: %s", type(error).__name__)
-                total += 5000
-        price = price_of(chat["model"], int(total))
+        limits = self.bot.limits
+        total = (chat["tokens"] or PROMPT_TOKENS) + new
+        price = price_of(chat["model"], total)
         model, read_at = self._cached
         cached = chat["tokens"] if model == chat["model"] and time.time() - read_at < CACHE_LIFE else 0
         reading = ((total - cached) * price.input * 2 + cached * price.read) / 1e6
-        left = bot.limits.left()
+        left = limits.left()
         if reading > left:
-            size = f"{int(total):,}".replace(",", " ")
+            size = f"{total:,}".replace(",", " ")
             raise Refused(
                 f"Только прочитать этот чат (≈{size} токенов) стоит {usd(reading)}, а до лимита осталось {usd(left)}. "
-                f"Начните новый чат: /new. Или поднимите лимит: {bot.limits.higher()}"
+                f"Начните новый чат: /new. Или поднимите лимит: {limits.higher()}"
             )
         affordable = int((left - reading) / price.output * 1e6)
-        max_tokens = min(bot.config.max_tokens, max(affordable, 4000))
+        max_tokens = min(self.bot.config.max_tokens, max(affordable, 4000))
         return max_tokens, left + 4000 * price.output / 1e6
 
     # --- ответ
@@ -279,7 +272,7 @@ class Talk:
         if rejected:
             store.delete_message(question)
         elif content := answer.history():
-            store.add_message(self.chat, "assistant", content)
+            store.add_message(self.chat, "assistant", content, answer.tokens or None)
         for file_id in answer.files():
             store.add_file(self.chat, file_id)
         values = {"container": answer.container, "used": time.time()}

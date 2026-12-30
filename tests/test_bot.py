@@ -299,12 +299,18 @@ class Files(BotCase):
         self.settle()
         self.assertEqual(self.rows("SELECT count(*) FROM messages"), [(0,)])
 
-    def test_expensive_file_is_not_sent(self):
-        self.claude.count = 900_000
-        self.telegram.message(document=self.telegram.file(b"%PDF", "book.pdf", "application/pdf"), caption="о чём?")
-        note = self.telegram.wait_text("Только прочитать этот чат")
-        self.assertIn("≈900 000 токенов", note)
-        self.assertEqual(self.claude.requests, [])
+    def test_long_or_locked_pdf_is_only_in_the_sandbox(self):
+        for size, body in ((21_000, b"%PDF"), (100, b"%PDF /Encrypt")):
+            with self.subTest(size=size, body=body):
+                self.claude.count = size
+                self.ask("/new", "Новый чат")
+                self.telegram.message(document=self.telegram.file(body, "Отчёт: май?.pdf", "application/pdf"))
+                self.telegram.wait_text("Ответ")
+                self.settle()
+                content = self.claude.requests[-1]["messages"][0]["content"]
+                self.assertEqual([b["type"] for b in content], ["container_upload", "text"])
+                self.assertIn("[Файл: Отчёт: май?.pdf]", content[1]["text"])
+        self.assertEqual({f["name"] for f in self.claude.files.values()}, {"Отчёт_ май_.pdf"})
 
 
 def priced(words: str, dollars: float, **more):
@@ -455,6 +461,7 @@ class Trouble(BotCase):
         cases = [
             (fails(401, "authentication_error", "invalid x-api-key"), "не принял ключ", 1),
             (fails(400, "invalid_request_error", "Your credit balance is too low to access"), "кончились деньги", 1),
+            (fails(400, "invalid_request_error", "You have reached your specified API usage limits"), "в консоли", 1),
             (fails(400, "invalid_request_error", "image <too> large"), "Причина: image &lt;too&gt; large", 0),
             (fails(429, "rate_limit_error", "slow down"), "просит подождать", 1),
             (fails(529, "overloaded_error", "Overloaded"), "перегружен", 1),
@@ -470,12 +477,13 @@ class Trouble(BotCase):
                 self.assertEqual(self.rows("SELECT count(*) FROM messages WHERE chat = ?", chat), [(kept,)])
 
     def test_connection_is_cut(self):
-        for cut in ("broken", "quiet"):
+        cases = {"broken": "Связь с Claude оборвалась", "quiet": "Связь с Claude оборвалась", "error": "перегружен"}
+        for cut, note in cases.items():
             with self.subTest(cut):
                 self.ask("/new", "Новый чат")
                 self.claude.script["обрыв"] = text("Начало ответа. " * 10, cut=cut)
                 self.ask("обрыв", "Начало ответа")
-                self.telegram.wait(lambda: "Связь с Claude оборвалась" in self.telegram.texts()[-1])
+                self.telegram.wait(lambda: note in self.telegram.texts()[-1])
                 self.settle()
                 self.ask("ещё раз")
                 roles = [m["role"] for m in self.claude.requests[-1]["messages"]]
@@ -634,28 +642,31 @@ class Chats(BotCase):
         self.assertEqual(self.claude.requests[-1]["model"], "claude-haiku-5-5")
 
     def test_long_chat_is_shortened(self):
+        def reply(claude, http, request):
+            asked = sum(m["role"] == "user" for m in request["messages"])
+            size = {"output_tokens": 50, "input_tokens": 2500 + 1000 * asked}
+            text("Ответ", end=size)(claude, http, request)
+
         self.stop()
         self.config = replace(self.config, context_tokens=5000)
         self.start()
         self.claude.script["This conversation has become long"] = text("Обсуждали котов.")
-        self.claude.script["вопрос"] = text("Ответ", end={"output_tokens": 50, "input_tokens": 6000})
-        self.claude.count = 4000  # последние вопросы с ответами занимают больше половины чата: сжимать невыгодно
-        for number in range(5):
+        self.claude.script["вопрос"] = reply
+        for number in range(4):  # после третьего вопроса чат уже длинный, но сжимать его ещё невыгодно
             self.ask(f"вопрос {number}")
             self.settle()
-        self.assertEqual(len(self.claude.requests), 5)
-        self.claude.count = 2000
-        self.ask("вопрос 5")
+        self.assertEqual(len(self.claude.requests), 4)
+        self.ask("вопрос 4")
         self.telegram.wait_text("сжал в краткое содержание")
         self.settle()
-        self.assertIn("last 3 message(s)", self.claude.requests[-1]["messages"][-1]["content"][0]["text"])
-        self.assertLess(self.rows("SELECT tokens FROM chats")[0][0], 2100)
-        self.claude.count = 4000
-        self.ask("вопрос 6")
+        self.assertIn("last 1 message(s)", self.claude.requests[-1]["messages"][-1]["content"][0]["text"])
+        self.assertTrue(3500 < self.rows("SELECT tokens FROM chats")[0][0] < 3700)
+        self.ask("вопрос 5")
+        self.settle()
         messages = self.claude.requests[-1]["messages"]
         self.assertIn("Обсуждали котов.", messages[0]["content"][0]["text"])
-        asked = [m["content"][0]["text"][-8:] for m in messages if m["role"] == "user"]
-        self.assertEqual(asked[1:], ["вопрос 3", "вопрос 4", "вопрос 5", "вопрос 6"])
+        self.assertEqual([m["content"][0]["text"][-8:] for m in messages[1:]], ["вопрос 4", "Ответ", "вопрос 5"])
+        self.assertEqual(len(self.claude.requests), 7, "чат снова сжат, хотя уже короткий")
 
 
 class Topics(BotCase):
@@ -709,7 +720,7 @@ class CommandLine(unittest.TestCase):
             "PAIR_CODE": "code",
         }
         self.claude.script["with bash"] = stream(
-            lambda c, r: [*code(c, [c.add_file("result.csv", b"a,b\n1,2\n")]), {"type": "text", "text": "OK"}]
+            lambda c, r: [*code(c, [c.add_file("Итог.csv", b"a,b\n1,2\n")]), {"type": "text", "text": "OK"}]
         )
 
     def tearDown(self):
@@ -731,6 +742,8 @@ class CommandLine(unittest.TestCase):
     def test_check_failures(self):
         self.assertEqual(self.bot("--check", TELEGRAM_BOT_TOKEN="1:wrong").returncode, 10)
         self.assertEqual(self.bot("--check", ANTHROPIC_API_KEY="wrong").returncode, 20)
+        self.claude.script = {"with bash": text("Не вышло")}
+        self.assertEqual(self.bot("--check").returncode, 50)
         self.claude.script = {"": fails(400, "invalid_request_error", "Your credit balance is too low")}
         self.assertEqual(self.bot("--check").returncode, 30)
 

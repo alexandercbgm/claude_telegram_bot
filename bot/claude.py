@@ -1,7 +1,9 @@
 """Запросы к Claude: ответ по мере написания, учёт расхода, песочница, сжатие длинных чатов."""
 
 import asyncio
+import base64
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +20,7 @@ SYSTEM = (Path(__file__).parent / "prompt.md").read_text("utf-8")
 TOOLS = [{"type": "code_execution_20260521", "name": "code_execution"}]
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 PROMPT_TOKENS = 2500  # указания модели и описание песочницы
+BYTES_PER_TOKEN = 3.5  # в среднем для текста и кода
 MAX_PAUSES = 6  # сколько раз продолжаем ответ, который API поставил на паузу
 
 SHORTEN = """<bot>This conversation has become long. Everything above except the user's last {kept} message(s) \
@@ -68,7 +71,6 @@ class Answer:
 class Meter:
     """Оценка расхода по ходу ответа. Точные цифры API присылает только в самом конце."""
 
-    BYTES_PER_TOKEN = 3.5
     THINKING_SPEED = 70  # токенов в секунду: текст размышлений API не показывает
 
     def __init__(self, hour_cache: bool):
@@ -97,7 +99,7 @@ class Meter:
 
     def usd(self) -> float:
         thinking = self._thinking + (time.monotonic() - self._thinking_since if self._thinking_since else 0)
-        output = self._bytes / self.BYTES_PER_TOKEN + thinking * self.THINKING_SPEED
+        output = self._bytes / BYTES_PER_TOKEN + thinking * self.THINKING_SPEED
         # После каждого запуска кода модель перечитывает разговор из кэша.
         size = prompt_tokens(self.usage)
         rereading = self._tools * size * price_of(self.model, size).read / 1e6
@@ -227,55 +229,49 @@ class Claude:
             if step.get("type") == "fallback_message":
                 answer.served_by = step["model"]
 
-    async def count(self, chat, messages: list[dict]) -> int:
-        """Точный размер запроса в токенах. Подсчёт бесплатный."""
-        request = self._request(chat, messages, 1)
-        names = ("model", "system", "tools", "messages")
-        result = await self.api.beta.messages.count_tokens(**{name: request[name] for name in names})
-        return result.input_tokens
-
     async def shorten(self, chat) -> bool:
         """Заменяет начало длинного разговора кратким содержанием, чтобы ответы не дорожали."""
         messages = self.store.messages(chat["id"])
-        kept, size = await self._what_to_keep(chat, messages)
-        if not kept:
+        questions = [i for i, message in enumerate(messages) if message["role"] == "user"]
+        for kept in (3, 2, 1):
+            old = messages[: questions[-kept]] if len(questions) > kept else []
+            size = max((message["total"] or 0 for message in old), default=0) - PROMPT_TOKENS
+            # После сжатия разговор заново пишется в кэш. Это окупается, если убрать хотя бы половину.
+            if size * 2 >= chat["tokens"]:
+                break
+        else:
             return False
+        task = {"role": "user", "content": [{"type": "text", "text": SHORTEN.format(kept=kept)}]}
         answer = Answer(container=chat["container"])
-        await self.answer(chat, [*messages, _shorten_task(kept)], 6000, answer, budget=1.0)
+        await self.answer(chat, [*messages, task], 6000, answer, budget=1.0)
         summary = parse(answer.text).text
         if answer.stop != "end_turn" or not summary:
             log.warning("could not shorten chat %s: %s", chat["id"], answer.error or answer.stop)
             return False
-        last = messages[_questions(messages)[-kept] - 1]
         text = f"<bot>The beginning of the conversation, shortened:</bot>\n{summary}"
-        self.store.shorten(chat["id"], last["id"], [{"type": "text", "text": text}])
-        self.store.update_chat(chat["id"], tokens=size + int(len(text.encode()) / Meter.BYTES_PER_TOKEN))
+        saved = size - int(len(text.encode()) / BYTES_PER_TOKEN)
+        self.store.shorten(chat["id"], old[-1]["id"], [{"type": "text", "text": text}], saved)
         return True
-
-    async def _what_to_keep(self, chat, messages: list[dict]) -> tuple[int, int]:
-        """Сколько последних вопросов с ответами оставить при сжатии и сколько в них токенов.
-
-        После сжатия разговор заново пишется в кэш, поэтому оно выгодно, только если убирает хотя бы половину.
-        """
-        questions = _questions(messages)
-        for kept in (3, 2, 1):
-            if len(questions) > kept:
-                try:
-                    size = await self.count(chat, [*messages[questions[-kept] :], _shorten_task(kept)])
-                except (anthropic.APIError, httpx2.HTTPError) as error:
-                    log.warning("could not count tokens: %s", type(error).__name__)
-                    break
-                if size * 2 <= chat["tokens"]:
-                    return kept, size
-        return 0, 0
 
     # --- файлы
 
     async def upload(self, chat: int, path: Path, name: str, mime: str) -> str:
+        name = re.sub(r'[<>:"|?*\\/\x00-\x1f]', "_", name)[-200:]  # такие знаки в именах API не принимает
         with path.open("rb") as file:
             stored = await self.api.files.upload(file=(name, file, mime))
         self.store.add_file(chat, stored.id)
         return stored.id
+
+    async def pdf_tokens(self, path: Path, model: str) -> int | None:
+        """Сколько токенов займёт PDF целиком. None: Claude такой не прочитает, например из-за пароля."""
+        data = base64.b64encode(path.read_bytes()).decode()
+        block = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}}
+        try:
+            count = await self.api.messages.count_tokens(model=model, messages=[{"role": "user", "content": [block]}])
+        except (anthropic.BadRequestError, anthropic.RequestTooLargeError) as error:
+            log.info("a PDF goes to the sandbox only: %s", type(error).__name__)
+            return None
+        return count.input_tokens
 
     async def download(self, file_id: str, path: Path) -> str:
         """Скачивает файл из песочницы. Возвращает его имя."""
@@ -292,30 +288,24 @@ class Claude:
                 log.warning("could not delete a file: %s", type(error).__name__)
 
 
-def _shorten_task(kept: int) -> dict:
-    return {"role": "user", "content": [{"type": "text", "text": SHORTEN.format(kept=kept)}]}
-
-
-def _questions(messages: list[dict]) -> list[int]:
-    return [i for i, message in enumerate(messages) if message["role"] == "user"]
-
-
 def explain(error: Exception) -> tuple[str, bool]:
     """Что сказать пользователю об ошибке и надо ли убрать его сообщение из памяти чата."""
-    detail = str(getattr(error, "message", "") or error)
     body = getattr(error, "body", None)
-    if isinstance(body, dict) and isinstance(body.get("error"), dict):
-        detail = body["error"].get("message") or detail
+    about = body.get("error") if isinstance(body, dict) else None
+    kind, detail = (about.get("type"), about.get("message")) if isinstance(about, dict) else ("", "")
+    detail = str(detail or getattr(error, "message", "") or error)[:300]
     if "credit balance" in detail:
         return "На счёте Claude API кончились деньги. Пополните его на platform.claude.com и напишите «ещё раз».", False
+    if "usage limits" in detail:
+        return f"Достигнут предел расходов, который задан в консоли API: {detail}", False
     if isinstance(error, anthropic.AuthenticationError):
-        return "Claude не принял ключ API. Создайте новый на platform.claude.com и запустите установку ещё раз.", False
-    if isinstance(error, anthropic.RateLimitError):
+        return "Claude не принял ключ API. Создайте новый на platform.claude.com и впишите его на сервере.", False
+    if kind == "rate_limit_error":
         return f"Claude просит подождать: {detail}\nНапишите «ещё раз» через минуту.", False
     if isinstance(error, (anthropic.BadRequestError, anthropic.RequestTooLargeError)):
         return f"Claude не принял это сообщение, в памяти чата его не будет. Причина: {detail}", True
-    if isinstance(error, anthropic.APIStatusError) and error.status_code < 500:
+    if isinstance(error, anthropic.APIStatusError) and 400 <= error.status_code < 500:
         return f"Claude вернул ошибку {error.status_code}: {detail}", False
-    if isinstance(error, anthropic.APIStatusError):
-        return "Claude сейчас перегружен. Напишите «ещё раз» через минуту.", False
+    if isinstance(error, anthropic.APIStatusError):  # в том числе ошибка посреди ответа, у неё код 200
+        return "Claude сейчас перегружен или недоступен. Напишите «ещё раз» через минуту.", False
     return "Связь с Claude оборвалась. Напишите «ещё раз».", False

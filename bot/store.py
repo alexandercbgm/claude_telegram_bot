@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS messages (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
     chat    INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
     role    TEXT NOT NULL,
-    content TEXT NOT NULL                   -- блоки Messages API
+    content TEXT NOT NULL,                  -- блоки Messages API
+    total   INTEGER                         -- у ответов: размер разговора вместе с ним, токенов
 );
 CREATE INDEX IF NOT EXISTS messages_by_chat ON messages(chat, id);
 CREATE TABLE IF NOT EXISTS files (          -- файлы чата в хранилище Claude
@@ -103,10 +104,10 @@ class Store:
 
     # --- переписка
 
-    def add_message(self, chat: int, role: str, content: list[dict]) -> int:
+    def add_message(self, chat: int, role: str, content: list[dict], total: int | None = None) -> int:
         return self.db.execute(
-            "INSERT INTO messages (chat, role, content) VALUES (?, ?, ?)",
-            (chat, role, json.dumps(content, ensure_ascii=False)),
+            "INSERT INTO messages (chat, role, content, total) VALUES (?, ?, ?, ?)",
+            (chat, role, json.dumps(content, ensure_ascii=False), total),
         ).lastrowid
 
     def delete_message(self, message: int) -> None:
@@ -114,13 +115,15 @@ class Store:
 
     def messages(self, chat: int) -> list[dict]:
         rows = self.db.execute("SELECT * FROM messages WHERE chat = ? ORDER BY id", (chat,))
-        return [{"id": r["id"], "role": r["role"], "content": json.loads(r["content"])} for r in rows]
+        return [dict(row) | {"content": json.loads(row["content"])} for row in rows]
 
-    def shorten(self, chat: int, last: int, content: list[dict]) -> None:
-        """Заменяет всё начало переписки, по сообщение last включительно, одним сообщением."""
+    def shorten(self, chat: int, last: int, content: list[dict], saved: int) -> None:
+        """Заменяет начало переписки, по сообщение last включительно, одним сообщением. saved: сколько это токенов."""
         self.db.execute("DELETE FROM messages WHERE chat = ? AND id < ?", (chat, last))
+        self.db.execute("UPDATE messages SET total = total - ? WHERE chat = ?", (saved, chat))
+        self.db.execute("UPDATE chats SET tokens = tokens - ? WHERE id = ?", (saved, chat))
         self.db.execute(
-            "UPDATE messages SET role = 'user', content = ? WHERE id = ?",
+            "UPDATE messages SET role = 'user', content = ?, total = NULL WHERE id = ?",
             (json.dumps(content, ensure_ascii=False), last),
         )
 

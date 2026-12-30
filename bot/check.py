@@ -8,6 +8,7 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 
+import anthropic
 import httpx2
 
 from .claude import Answer, Claude, explain
@@ -15,7 +16,7 @@ from .money import MODELS
 from .store import Store
 from .telegram import Telegram, TelegramError
 
-OK, TELEGRAM_FAILED, KEY_REJECTED, NO_MONEY, CLAUDE_FAILED = 0, 10, 20, 30, 40
+OK, TELEGRAM_FAILED, KEY_REJECTED, NO_MONEY, CLAUDE_FAILED, FILES_FAILED = 0, 10, 20, 30, 40, 50
 
 
 async def check(config) -> int:
@@ -50,11 +51,11 @@ async def _check_claude(claude: Claude, store: Store, model: str, folder: Path) 
     source = folder / "numbers.csv"
     source.write_text("a,b\n1,2\n")
     try:
-        stored = await claude.upload(0, source, "numbers.csv", "text/csv")
-    except Exception as error:
+        stored = await claude.upload(0, source, "Числа.csv", "text/csv")
+    except (anthropic.APIError, httpx2.HTTPError) as error:
         print(f"Fajly: OSHIBKA. {type(error).__name__}: {error}")
-        return CLAUDE_FAILED
-    task = 'Copy the attached numbers.csv to "$OUTPUT_DIR/result.csv" with bash, then reply with one word: OK'
+        return FILES_FAILED
+    task = 'Copy the attached CSV file to "$OUTPUT_DIR/Итог.csv" with bash, then reply with one word: OK'
     answer = await _ask(
         claude,
         store,
@@ -62,15 +63,14 @@ async def _check_claude(claude: Claude, store: Store, model: str, folder: Path) 
         [{"type": "container_upload", "file_id": stored}, {"type": "text", "text": task}],
     )
     spent += answer.usd
-    files = answer.files()
+    files, name = answer.files(), ""
     if files:
-        await claude.download(files[0], folder / "result.csv")
+        name = await claude.download(files[0], folder / "result.csv")
     await claude.forget([stored, *files])
-    if answer.stop != "end_turn":
-        return _failed("Pesochnica", answer)
-    if not files:
-        print("Pesochnica: OSHIBKA. Claude ne vernul fajl: " + json.dumps(answer.history())[:1500])
-        return CLAUDE_FAILED
+    if name != "Итог.csv" or (folder / "result.csv").read_bytes() != source.read_bytes():
+        print(f"Pesochnica: OSHIBKA. {answer.error or answer.stop}, fajl {ascii(name)}")
+        print(json.dumps(answer.history())[:1500])
+        return FILES_FAILED
     print(f"Pesochnica i fajly: OK. Proverka stoila ${spent:.4f}")
     return OK
 

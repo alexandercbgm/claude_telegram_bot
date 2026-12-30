@@ -1,5 +1,6 @@
 """Подставные серверы Телеграма и Claude. Строго проверяют запросы бота по документации."""
 
+import base64
 import json
 import re
 import threading
@@ -291,18 +292,30 @@ class Claude:
         if verb == "POST" and route == "/v1/files":
             _, files = multipart(http.headers, body)
             name, data = files["file"]
+            if not re.fullmatch(r'[^<>:"|?*\\/\x00-\x1f]{1,255}', name):
+                return http.json(400, _error("invalid_request_error", "Invalid file name"))
             return http.json(200, self._about(self.add_file(name, data, made_by_claude=False)))
         if route.startswith("/v1/files/"):
             return self._file(http, verb, route.split("/"))
         request = json.loads(body)
         if route == "/v1/messages/count_tokens":
-            self._validate(request, None)
-            return http.json(200, {"input_tokens": self.count})
+            return self._count(http, request)
         self._validate(request, http.headers.get("anthropic-beta") or "")
         self.requests.append(request)
         question = _last_text(request["messages"])
         reply = next((reply for part, reply in self.script.items() if part in question), text("Ответ"))
         reply(self, http, request)
+
+    def _count(self, http: Handler, request: dict) -> None:
+        """Подсчёт не принимает песочницу и файлы из хранилища, только содержимое в самом запросе."""
+        blocks = [block for message in request["messages"] for block in message["content"]]
+        sources = [block["source"]["type"] for block in blocks if "source" in block]
+        if request.get("tools") or any(b["type"] == "container_upload" for b in blocks) or {"file", "url"} & {*sources}:
+            self.problems.append("подсчёт токенов с песочницей или файлом")
+            return http.json(400, _error("invalid_request_error", "not supported by token counting"))
+        if any(b"/Encrypt" in base64.b64decode(block["source"]["data"]) for block in blocks if "source" in block):
+            return http.json(400, _error("invalid_request_error", "The PDF specified is password protected."))
+        http.json(200, {"input_tokens": self.count})
 
     def _about(self, file_id: str) -> dict:
         file = self.files[file_id]
@@ -330,7 +343,7 @@ class Claude:
             return http.json(400, _error("invalid_request_error", "File is not downloadable"))
         http.answer(200, self.files[file_id]["body"], "application/octet-stream")
 
-    def _validate(self, request: dict, beta: str | None) -> None:
+    def _validate(self, request: dict, beta: str) -> None:
         def need(condition, why):
             if not condition:
                 self.problems.append(f"{why}: {json.dumps(request, ensure_ascii=False)[:400]}")
@@ -340,21 +353,20 @@ class Claude:
         self._systems.add(request["system"])
         need(len(self._systems) == 1, "указания модели меняются между запросами: кэш не сработает")
         need(request["tools"] == [{"type": "code_execution_20260521", "name": "code_execution"}], "инструменты")
-        if beta is not None:
-            allowed = {"model", "max_tokens", "system", "tools", "messages", "output_config", "cache_control"}
-            allowed |= {"container", "fallbacks", "stream"}
-            need(set(request) <= allowed, "лишнее поле")
-            need(1 <= request["max_tokens"] <= 128_000 and request["stream"] is True, "max_tokens или stream")
-            need(request["output_config"] in [{"effort": e} for e in ("low", "medium", "high")], "effort")
-            good_cache = [{"type": "ephemeral"}, {"type": "ephemeral", "ttl": "1h"}]
-            need(request["cache_control"] in good_cache, "cache_control")
-            with_fallback = request.get("fallbacks") == "default"
-            need(with_fallback == ("server-side-fallback-2026-07-01" in beta), "fallbacks без заголовка")
-            need(with_fallback != (model == "claude-haiku-5-5"), "у Haiku нет запасной модели на сервере")
+        allowed = {"model", "max_tokens", "system", "tools", "messages", "output_config", "cache_control"}
+        allowed |= {"container", "fallbacks", "stream"}
+        need(set(request) <= allowed, "лишнее поле")
+        need(1 <= request["max_tokens"] <= 128_000 and request["stream"] is True, "max_tokens или stream")
+        need(request["output_config"] in [{"effort": e} for e in ("low", "medium", "high")], "effort")
+        good_cache = [{"type": "ephemeral"}, {"type": "ephemeral", "ttl": "1h"}]
+        need(request["cache_control"] in good_cache, "cache_control")
+        with_fallback = request.get("fallbacks") == "default"
+        need(with_fallback == ("server-side-fallback-2026-07-01" in beta), "fallbacks без заголовка")
+        need(with_fallback != (model == "claude-haiku-5-5"), "у Haiku нет запасной модели на сервере")
         messages = request["messages"]
         paused = any(b["type"] == "server_tool_use" for b in messages[-1]["content"])
         need(messages[0]["role"] == "user", "первое сообщение не от пользователя")
-        need(messages[-1]["role"] == "user" or (beta is not None and paused), "последнее сообщение не от пользователя")
+        need(messages[-1]["role"] == "user" or paused, "последнее сообщение не от пользователя")
         for position, message in enumerate(messages):
             blocks = message["content"]
             need(message["role"] in ("user", "assistant") and isinstance(blocks, list) and blocks, "сообщение")
@@ -415,7 +427,7 @@ def usage(fresh=100, written=0, read=0, output=1, hour=True, **more) -> dict:
 
 
 def stream(blocks, stop="end_turn", start=None, end=None, model=None, container=None, pause=0.0, cut=""):
-    """Ответ потоком. Текст уходит кусками по 40 знаков. cut: оборвать связь (broken) или молча закончить (quiet)."""
+    """Ответ потоком. Текст уходит кусками по 40 знаков. cut: оборвать связь (broken), молча закончить (quiet), ошибка (error)."""
 
     def reply(claude, http, request):
         http.send_response(200)
@@ -461,6 +473,8 @@ def stream(blocks, stop="end_turn", start=None, end=None, model=None, container=
                 send("content_block_start", index=index, content_block=block)
             send("content_block_stop", index=index)
         if cut:
+            if cut == "error":
+                send("error", error={"type": "overloaded_error", "message": "Overloaded"})
             if cut == "quiet":
                 http.chunk(b"")
             http.close_connection = True

@@ -120,6 +120,10 @@ settings() {
             0) return ;;
             10) token="" ;;
             20) key="" ;;
+            50)
+                say "S fajlami ne poluchilos, ostalnoe rabotaet. Prishlite etot tekst Claude"
+                return
+                ;;
             30) fail "na schete Claude API net deneg. Popolnite ego na platform.claude.com i povtorite komandu" ;;
             *) fail "proverka ne proshla. Prishlite etot tekst Claude" ;;
         esac
